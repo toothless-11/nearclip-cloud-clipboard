@@ -1,0 +1,118 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="light dark">
+<title>贴贴云剪贴板</title>
+<meta name="description" content="借 GitHub Pages 与秘密 Gist 实现的免费云剪贴板：手机和电脑之间同步文字，端到端加密，无需自建服务器。">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E📋%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="wrap">
+
+  <header class="top">
+    <div>
+      <h1>📋 贴贴云剪贴板</h1>
+      <p class="sub">手机 ↔ 电脑，借 GitHub 免费同步文字 · 端到端加密 · 无需服务器</p>
+    </div>
+    <span id="status" class="pill idle">未连接</span>
+  </header>
+
+  <div id="alert" class="alert" role="alert" hidden></div>
+  <noscript><div class="alert err">需要启用 JavaScript 才能使用。</div></noscript>
+
+  <!-- 首次配置 -->
+  <section id="setup" class="card" hidden>
+    <h2><span class="step">1</span>GitHub 令牌</h2>
+    <div id="tokenStep">
+      <p class="hint">令牌相当于一把只放在这台设备浏览器里的钥匙，用来读写你 GitHub 账号下的“剪贴板”。它不会上传到任何别的地方。</p>
+      <div class="row">
+        <input id="tokenInput" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="github_pat_… 或 ghp_…">
+        <button id="tokenSave" class="btn primary" type="button">验证并保存</button>
+      </div>
+      <details class="help">
+        <summary>怎么拿到令牌？（只需做一次，约 1 分钟）</summary>
+        <ol>
+          <li>登录 GitHub 后打开 <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">github.com/settings/personal-access-tokens/new</a>（新建细粒度令牌）。</li>
+          <li><b>Token name</b> 随便填，比如 <code>cloud-clipboard</code>；<b>Expiration</b> 选一个有效期（例如 90 天，到期后重新生成一个即可）。</li>
+          <li>展开 <b>Account permissions</b>，找到 <b>Gists</b>，把权限改成 <b>Read and write</b>，其他都不用动。</li>
+          <li>点页面底部的 <b>Generate token</b>，复制生成的令牌，粘贴到上面的输入框。</li>
+          <li class="alt">另一种做法：用经典令牌，只勾选 <code>gist</code> 一项（入口在 Settings → Developer settings → Personal access tokens → Tokens (classic)）。</li>
+        </ol>
+      </details>
+    </div>
+    <div id="tokenSaved" class="saved" hidden>
+      <span id="tokenSavedText"></span>
+      <button id="changeTokenBtn" class="btn small" type="button">更换令牌</button>
+    </div>
+
+    <div id="stepConnect" hidden>
+      <h2><span class="step">2</span>创建或连接剪贴板</h2>
+      <p class="hint">第一次使用：点「新建剪贴板」。另一台设备：粘贴第一台设备生成的同步码。</p>
+      <div class="row">
+        <button id="createBtn" class="btn primary" type="button">新建剪贴板</button>
+      </div>
+      <div class="row">
+        <input id="syncInput" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="或粘贴同步码 nc1.…">
+        <button id="joinBtn" class="btn" type="button">连接</button>
+      </div>
+    </div>
+
+    <div id="syncReveal" class="syncbox" hidden>
+      <p><b>剪贴板已创建！这是同步码，请在另一台设备上粘贴它：</b></p>
+      <code id="syncCodeText"></code>
+      <div class="row">
+        <button id="syncCopyBtn" class="btn primary" type="button">复制同步码</button>
+        <button id="syncDoneBtn" class="btn" type="button">我已保存，开始使用</button>
+      </div>
+      <p class="hint warn">同步码相当于这块剪贴板的密码，请勿公开。令牌不包含在同步码里，另一台设备需要填同一个令牌。</p>
+    </div>
+  </section>
+
+  <!-- 主界面 -->
+  <section id="main" class="card" hidden>
+    <div class="row actions">
+      <button id="sendBtn" class="btn primary big" type="button">📤 发送本机剪贴板</button>
+      <button id="refreshBtn" class="btn" type="button">🔄 立即刷新</button>
+    </div>
+    <label class="toggle">
+      <input id="autoWrite" type="checkbox">
+      <span>收到新内容时自动写入本机剪贴板（浏览器不允许时会提示你点「复制」）</span>
+    </label>
+    <p id="deviceInfo" class="hint"></p>
+
+    <h3>最近内容 <span id="count" class="count"></span></h3>
+    <ul id="history" class="history"></ul>
+    <p id="empty" class="hint" hidden>还没有内容。在手机或电脑上复制一段文字，然后点「发送本机剪贴板」。</p>
+
+    <details class="settings">
+      <summary>设置</summary>
+      <div class="row">
+        <button id="showSyncBtn" class="btn small" type="button">显示同步码（给另一台设备用）</button>
+      </div>
+      <div id="syncAgain" class="syncbox" hidden>
+        <code id="syncCodeText2"></code>
+        <div class="row">
+          <button id="syncCopyBtn2" class="btn small" type="button">复制同步码</button>
+        </div>
+      </div>
+      <div class="row">
+        <button id="clearRemoteBtn" class="btn small danger" type="button">清空云端历史</button>
+        <button id="changeTokenBtn2" class="btn small" type="button">更换令牌（保留同步码）</button>
+        <button id="resetBtn" class="btn small" type="button">断开并清除本机配置</button>
+      </div>
+    </details>
+  </section>
+
+  <footer class="foot">
+    数据保存在你自己的 GitHub 账号里（一个秘密 Gist），内容在浏览器内用 AES-256-GCM 加密后才上传；网页由 GitHub Pages 托管，没有自建服务器。
+    云剪贴板只适合文字；大文件请用贴贴的蓝牙 / USB 通道。
+  </footer>
+</div>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script src="app.js"></script>
+</body>
+</html>
