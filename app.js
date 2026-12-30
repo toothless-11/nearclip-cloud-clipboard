@@ -20,7 +20,13 @@ const AAD = new TextEncoder().encode('nearclip-cloud-v1');
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
-class AppError extends Error {}
+class AppError extends Error {
+  constructor(message, code) {
+    super(message);
+    this.name = 'AppError';
+    this.code = code || '';
+  }
+}
 
 /* ---------------- 纯函数：编码 / 加密 / 同步码 / 历史裁剪 ---------------- */
 
@@ -99,8 +105,10 @@ function parseSyncCodeParts(s) {
 }
 
 function isValidStoredItem(it) {
-  return !!it && typeof it.id === 'string' && typeof it.text === 'string' &&
-    typeof it.ts === 'number' && isFinite(it.ts);
+  return !!it && typeof it.id === 'string' && it.id.length > 0 && it.id.length <= 128 &&
+    typeof it.text === 'string' && typeof it.ts === 'number' && isFinite(it.ts) &&
+    (it.deviceId === undefined || typeof it.deviceId === 'string') &&
+    (it.deviceLabel === undefined || typeof it.deviceLabel === 'string');
 }
 
 function trimHistory(items) {
@@ -131,6 +139,8 @@ async function init() {
     deviceInfo: $('deviceInfo'), count: $('count'), history: $('history'), empty: $('empty'),
     showSyncBtn: $('showSyncBtn'), syncAgain: $('syncAgain'), syncCodeText2: $('syncCodeText2'),
     syncCopyBtn2: $('syncCopyBtn2'), clearRemoteBtn: $('clearRemoteBtn'), resetBtn: $('resetBtn'),
+    manualBox: $('manualBox'), manualInput: $('manualInput'), manualSendBtn: $('manualSendBtn'),
+    manualCount: $('manualCount'),
     toast: $('toast')
   };
 
@@ -144,7 +154,8 @@ async function init() {
   const state = {
     token: '', gistId: '', keyB64: '', deviceId: '', autoWrite: true,
     key: null, history: [], seen: new Set(), version: null,
-    baselineDone: false, polling: false, busy: false, connected: false, lastOnline: false
+    baselineDone: false, polling: false, busy: false, connected: false, lastOnline: false,
+    writing: false, writeSeq: 0, failCount: 0, nextPollAt: 0, lastSyncTs: 0, authAlert: false
   };
   let highlightId = '';
   let lastErrMsg = '';
@@ -241,7 +252,7 @@ async function init() {
         method: o.method || 'GET',
         headers: authHeaders(o.headers),
         body: o.body,
-        cache: 'no-cache'
+        cache: o.cache || 'no-cache'
       });
     } catch (e) {
       throw new AppError('网络不通：连不上 GitHub，请检查网络后再试。');
@@ -254,7 +265,7 @@ async function init() {
       const j = await res.json();
       if (j && j.message) msg = j.message;
     } catch (e) { /* 忽略非 JSON 响应 */ }
-    if (res.status === 401) throw new AppError('令牌无效或已过期，请到「设置 → 更换令牌」重新填写。');
+    if (res.status === 401) throw new AppError('令牌无效或已过期，请到「设置 → 更换令牌（保留同步码）」重新填写。', 'auth');
     if (res.status === 404) throw new AppError('找不到这个剪贴板（Gist 可能被删除了，或令牌没有 Gists 权限）。');
     if (res.status === 403 && /rate limit/i.test(msg)) throw new AppError('触发了 GitHub 的频率限制，请过几分钟再试。');
     if (res.status === 403) throw new AppError('GitHub 拒绝访问（403）。请确认令牌已开启 Gists 的 Read and write 权限。' + (msg ? '（' + msg + '）' : ''));
@@ -317,8 +328,8 @@ async function init() {
     return data.items.filter(isValidStoredItem);
   }
 
-  async function fetchRemote(key) {
-    const res = await gh('/gists/' + state.gistId);
+  async function fetchRemote(key, opts) {
+    const res = await gh('/gists/' + state.gistId, { cache: opts && opts.cache });
     if (res.status === 304) return { unchanged: true };
     if (!res.ok) await throwHttpError(res);
     const gist = await res.json();
@@ -343,16 +354,31 @@ async function init() {
 
   function markOnline() {
     state.lastOnline = true;
+    state.failCount = 0;
+    state.nextPollAt = 0;
+    state.lastSyncTs = Date.now();
+    if (state.authAlert) {
+      state.authAlert = false;
+      clearAlert();
+    }
     lastErrMsg = '';
     setStatus('ok', '已连接');
     el.status.title = '网页处于前台时每 3 秒自动检查一次新内容';
+    updateDeviceInfo();
   }
 
   function markOffline(e) {
     state.lastOnline = false;
     const msg = (e && e.message) ? e.message : '同步失败';
+    state.failCount++;
+    const waitMs = Math.min(POLL_MS * Math.pow(2, Math.min(state.failCount, 5)), 60000);
+    state.nextPollAt = Date.now() + waitMs;
     setStatus('err', '同步出错');
-    el.status.title = msg;
+    el.status.title = msg + '（' + Math.round(waitMs / 1000) + ' 秒后自动重试）';
+    if (e && e.code === 'auth') {
+      state.authAlert = true;
+      showAlert(msg + ' 重新填好令牌后会自动恢复同步，云端内容不会丢失。');
+    }
     if (msg !== lastErrMsg) {
       lastErrMsg = msg;
       toast(msg, 'err');
@@ -360,11 +386,16 @@ async function init() {
   }
 
   async function poll(force) {
-    if (!state.connected || state.polling) return false;
+    if (!state.connected || state.polling || state.writing) return false;
     if (!force && document.visibilityState === 'hidden') return false;
+    if (!force && navigator.onLine === false) return false;
+    if (!force && Date.now() < state.nextPollAt) return false;
     state.polling = true;
+    const seq = state.writeSeq;
     try {
       const r = await fetchRemote(state.key);
+      // 等待响应期间本机写入过（或已断开），这份结果可能过期，直接丢弃
+      if (!state.connected || seq !== state.writeSeq) return false;
       if (r.unchanged) { markOnline(); return false; }
       if (r.version && r.version === state.version) { markOnline(); return false; }
       state.version = r.version || state.version;
@@ -372,7 +403,7 @@ async function init() {
       applyItems(r.items);
       return true;
     } catch (e) {
-      markOffline(e);
+      if (state.connected) markOffline(e);
       return false;
     } finally {
       state.polling = false;
@@ -412,25 +443,39 @@ async function init() {
     }
   }
 
-  async function onSend() {
-    if (state.busy) return;
-    state.busy = true;
-    el.sendBtn.disabled = true;
-    el.sendBtn.textContent = '发送中…';
-    try {
-      let text;
-      try {
-        text = await navigator.clipboard.readText();
-      } catch (e) {
-        throw new AppError('无法读取本机剪贴板：请在浏览器弹出的提示里选择“允许”，并确认页面处于前台。');
-      }
-      if (!text) throw new AppError('本机剪贴板里没有文字内容。');
-      if (encoder.encode(text).length > MAX_TEXT_BYTES) {
-        throw new AppError('内容太大（超过 128 KB）。云剪贴板只适合文字，大文件请走贴贴的蓝牙 / USB。');
-      }
+  function setSendButtonsBusy(busy) {
+    el.sendBtn.disabled = busy;
+    el.sendBtn.textContent = busy ? '发送中…' : '📤 发送本机剪贴板';
+    el.manualSendBtn.disabled = busy;
+    el.manualSendBtn.textContent = busy ? '发送中…' : '发送这段文字';
+  }
 
-      // 先取云端最新内容再合并写入，尽量保留另一台设备刚发的内容
-      const remote = await fetchRemote(state.key);
+  function showManual(msg) {
+    el.manualBox.open = true;
+    if (msg) toast(msg, 'err');
+    try { el.manualInput.focus(); } catch (e) { /* 忽略 */ }
+  }
+
+  function updateManualCount() {
+    const bytes = encoder.encode(el.manualInput.value).length;
+    if (!bytes) {
+      el.manualCount.textContent = '';
+      el.manualCount.className = 'hint manual-count';
+      return;
+    }
+    const size = bytes < 1024 ? bytes + ' 字节' : (bytes / 1024).toFixed(1) + ' KB';
+    el.manualCount.textContent = size + ' / 128 KB';
+    el.manualCount.className = 'hint manual-count' + (bytes > MAX_TEXT_BYTES ? ' over' : '');
+  }
+
+  async function pushText(text) {
+    if (encoder.encode(text).length > MAX_TEXT_BYTES) {
+      throw new AppError('内容太大（超过 128 KB）。云剪贴板只适合文字，大文件请走贴贴的蓝牙 / USB。');
+    }
+    state.writing = true;
+    try {
+      // 用 reload 绕过缓存，确保拿到云端最新内容再合并写入，尽量保留另一台设备刚发的内容
+      const remote = await fetchRemote(state.key, { cache: 'reload' });
       const items = remote.items;
       if (remote.version) state.version = remote.version;
       if (!state.baselineDone) {
@@ -442,12 +487,12 @@ async function init() {
       if (newest && newest.text === text) {
         state.history = items;
         render();
-        toast('云端最新一条已经是这段文字，无需重复发送');
-        return;
+        return 'duplicate';
       }
 
       const item = { id: newId(), deviceId: state.deviceId, deviceLabel: deviceLabel, ts: Date.now(), text: text };
       const next = trimHistory([item].concat(items));
+      state.writeSeq++;
       const version = await patchItems(state.key, next);
       if (version) state.version = version;
       state.seen.add(item.id);
@@ -455,21 +500,66 @@ async function init() {
       highlightId = item.id;
       render();
       markOnline();
-      toast('已发送到云端剪贴板 ✓', 'ok');
+      return 'sent';
+    } finally {
+      state.writing = false;
+    }
+  }
+
+  async function onSend() {
+    if (state.busy) return;
+    state.busy = true;
+    setSendButtonsBusy(true);
+    try {
+      let text;
+      try {
+        text = await navigator.clipboard.readText();
+      } catch (e) {
+        showManual('无法读取本机剪贴板：请在浏览器提示里选择“允许”，或把文字粘贴到手动输入框发送。');
+        return;
+      }
+      if (!text) throw new AppError('本机剪贴板里没有文字内容。');
+      const result = await pushText(text);
+      toast(result === 'duplicate' ? '云端最新一条已经是这段文字，无需重复发送' : '已发送到云端剪贴板 ✓', result === 'duplicate' ? '' : 'ok');
     } catch (e) {
       const msg = (e && e.message) ? e.message : String(e);
       toast(msg, 'err');
       if (!(e instanceof AppError)) console.error(e);
     } finally {
       state.busy = false;
-      el.sendBtn.disabled = false;
-      el.sendBtn.textContent = '📤 发送本机剪贴板';
+      setSendButtonsBusy(false);
+    }
+  }
+
+  async function onManualSend() {
+    if (state.busy) return;
+    const text = el.manualInput.value;
+    if (!text) {
+      toast('请先输入或粘贴要发送的文字', 'err');
+      el.manualInput.focus();
+      return;
+    }
+    state.busy = true;
+    setSendButtonsBusy(true);
+    try {
+      const result = await pushText(text);
+      toast(result === 'duplicate' ? '云端最新一条已经是这段文字，无需重复发送' : '已发送到云端剪贴板 ✓', result === 'duplicate' ? '' : 'ok');
+      el.manualInput.value = '';
+      updateManualCount();
+    } catch (e) {
+      const msg = (e && e.message) ? e.message : String(e);
+      toast(msg, 'err');
+      if (!(e instanceof AppError)) console.error(e);
+    } finally {
+      state.busy = false;
+      setSendButtonsBusy(false);
     }
   }
 
   async function onCopyItem(it) {
     const ok = await copyText(it.text);
     toast(ok ? '已复制到本机剪贴板 ✓' : '复制失败：请点一下文字展开后长按手动复制', ok ? 'ok' : 'err');
+    return ok;
   }
 
   async function copyText(text) {
@@ -498,6 +588,18 @@ async function init() {
   }
 
   /* ---------- 渲染 ---------- */
+
+  function formatClock(ts) {
+    const d = new Date(ts);
+    const pad = (n) => (n < 10 ? '0' + n : '' + n);
+    return pad(d.getHours()) + ':' + pad(d.getMinutes()) + ':' + pad(d.getSeconds());
+  }
+
+  function updateDeviceInfo() {
+    const parts = ['本机：' + deviceLabel, '网页开着时每 3 秒自动检查新内容'];
+    if (state.lastSyncTs) parts.push('上次检查 ' + formatClock(state.lastSyncTs));
+    el.deviceInfo.textContent = parts.join(' · ');
+  }
 
   function formatTime(ts) {
     const d = new Date(ts);
@@ -539,7 +641,12 @@ async function init() {
       btn.type = 'button';
       btn.className = 'btn small copy';
       btn.textContent = '复制';
-      btn.addEventListener('click', () => onCopyItem(it));
+      btn.addEventListener('click', async () => {
+        const ok = await onCopyItem(it);
+        if (!ok) return;
+        btn.textContent = '已复制 ✓';
+        setTimeout(() => { if (btn.isConnected) btn.textContent = '复制'; }, 1500);
+      });
 
       li.appendChild(meta);
       li.appendChild(body);
@@ -560,10 +667,16 @@ async function init() {
     state.version = null;
     state.baselineDone = false;
     state.connected = true;
+    state.failCount = 0;
+    state.nextPollAt = 0;
+    state.lastSyncTs = 0;
+    state.authAlert = false;
+    state.writing = false;
+    state.writeSeq++;
     highlightId = '';
     lastErrMsg = '';
     el.autoWrite.checked = state.autoWrite;
-    el.deviceInfo.textContent = '本机：' + deviceLabel + ' · 网页开着时每 3 秒自动检查新内容';
+    updateDeviceInfo();
     setStatus('busy', '连接中…');
     render();
     poll(true);
@@ -597,6 +710,7 @@ async function init() {
 
   function backToTokenStep() {
     state.connected = false;
+    state.writeSeq++;
     el.main.hidden = true;
     el.setup.hidden = false;
     el.tokenStep.hidden = false;
@@ -636,11 +750,8 @@ async function init() {
 
   el.changeTokenBtn.addEventListener('click', () => backToTokenStep());
 
-  el.changeTokenBtn2.addEventListener('click', () => {
-    state.token = '';
-    try { persist(); } catch (e) { /* 忽略 */ }
-    backToTokenStep();
-  });
+  // 旧令牌先保留在本地，直到新令牌验证通过；中途放弃或刷新页面仍可继续使用
+  el.changeTokenBtn2.addEventListener('click', () => backToTokenStep());
 
   el.createBtn.addEventListener('click', async () => {
     if (state.busy) return;
@@ -715,13 +826,25 @@ async function init() {
   /* ---------- 主界面交互 ---------- */
 
   el.sendBtn.addEventListener('click', onSend);
+  el.manualSendBtn.addEventListener('click', onManualSend);
+  el.manualInput.addEventListener('input', updateManualCount);
+  el.manualInput.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+      e.preventDefault();
+      onManualSend();
+    }
+  });
 
   el.refreshBtn.addEventListener('click', async () => {
     if (el.refreshBtn.disabled) return;
+    if (state.busy || state.writing) {
+      toast('正在处理，请稍候再试');
+      return;
+    }
     el.refreshBtn.disabled = true;
     try {
       const changed = await poll(true);
-      if (!changed && state.lastOnline) toast('已是最新，暂时没有新内容');
+      if (!changed && state.lastOnline && !state.polling) toast('已是最新，暂时没有新内容');
     } finally {
       el.refreshBtn.disabled = false;
     }
@@ -744,16 +867,25 @@ async function init() {
 
   el.clearRemoteBtn.addEventListener('click', async () => {
     if (!window.confirm('确定清空云端剪贴板里的全部历史吗？另一台设备也会同步看到空列表。')) return;
+    if (state.busy || state.writing) {
+      toast('正在处理，请稍候再试');
+      return;
+    }
     el.clearRemoteBtn.disabled = true;
+    state.writing = true;
+    state.writeSeq++;
     try {
       const version = await patchItems(state.key, []);
       if (version) state.version = version;
       state.history = [];
+      highlightId = '';
       render();
+      markOnline();
       toast('云端历史已清空', 'ok');
     } catch (e) {
       toast((e && e.message) || '清空失败', 'err');
     } finally {
+      state.writing = false;
       el.clearRemoteBtn.disabled = false;
     }
   });
@@ -768,10 +900,18 @@ async function init() {
 
   load();
   el.autoWrite.checked = state.autoWrite;
+  updateManualCount();
 
   setInterval(() => { if (state.connected) poll(false); }, POLL_MS);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && state.connected) poll(true);
+  });
+  window.addEventListener('online', () => { if (state.connected) poll(true); });
+  window.addEventListener('offline', () => {
+    if (!state.connected) return;
+    state.lastOnline = false;
+    setStatus('err', '网络已断开');
+    el.status.title = '网络已断开，恢复后会自动重新同步';
   });
 
   if (state.token && state.gistId && state.keyB64) {

@@ -83,6 +83,16 @@
     </label>
     <p id="deviceInfo" class="hint"></p>
 
+    <details id="manualBox" class="manual">
+      <summary>手动发送一段文字（读不到剪贴板时用）</summary>
+      <textarea id="manualInput" rows="3" spellcheck="false" aria-label="要发送的文字" placeholder="在这里粘贴或输入要发送的文字…"></textarea>
+      <div class="row">
+        <button id="manualSendBtn" class="btn" type="button">发送这段文字</button>
+        <span id="manualCount" class="hint manual-count" aria-live="polite"></span>
+      </div>
+      <p class="hint">电脑上可按 Ctrl + Enter 发送。内容同样只在浏览器内加密后存进你的秘密 Gist。</p>
+    </details>
+
     <h3>最近内容 <span id="count" class="count"></span></h3>
     <ul id="history" class="history"></ul>
     <p id="empty" class="hint" hidden>还没有内容。在手机或电脑上复制一段文字，然后点「发送本机剪贴板」。</p>
